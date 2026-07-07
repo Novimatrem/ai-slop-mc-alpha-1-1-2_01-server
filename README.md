@@ -6,4 +6,4 @@ It's gotten further than I thought, but is still not quite there.
 
 I'll poke at this when I'm bored, I suppose, maybe one day it will be fully functional. Doubt it.
 
-![v2](https://gitlab.com/Novimatrem/ai-slop-mc-alpha-1-1-2_01-server/-/raw/main/v2.png)
+![v3](https://gitlab.com/Novimatrem/ai-slop-mc-alpha-1-1-2_01-server/-/raw/main/v3.png)

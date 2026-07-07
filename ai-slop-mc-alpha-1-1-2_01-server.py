@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 
 """
-Minecraft Alpha (protocol 2) server – flat world, ALL WATER above water.
-For testing: if suffocation persists, the issue is not grass.
+Minecraft Alpha (protocol 2) server – flat world, 2‑layer bedrock floor, air above.
+Clean version: no forced position correction, correct YZX block order.
+Spawn at y=4 – safely above the bedrock.
 """
 
 import asyncio
@@ -30,11 +31,13 @@ PACKET_DISCONNECT = 0xFF
 CHUNK_SIZE_X = 16
 CHUNK_SIZE_Y = 128
 CHUNK_SIZE_Z = 16
-GROUND_Y = 63                # not actually used for water world, but spawn Y kept
-SPAWN_Y_AIR = 64             # will be water block now
+SPAWN_Y_AIR = 4                # respawn point / compass
+SAFE_FEET_Y = 4.0              # player feet
 SPAWN_CHUNK_RADIUS = 2
-SAFE_FEET_Y = 64.0
-CORRECTION_DURATION = 5.0    # seconds to force safe Y (will be inside water, but may still drown)
+
+# Block IDs
+AIR = 0
+BEDROCK = 7
 
 # ----------------------------------------------------------------------
 # I/O helpers
@@ -67,7 +70,7 @@ def write_string(w, v):
     w.write(encoded)
 
 # ----------------------------------------------------------------------
-# Flat world generator – WATER ABOVE water
+# Flat world generator – YZX order
 # ----------------------------------------------------------------------
 class FlatWorld:
     def __init__(self):
@@ -80,26 +83,26 @@ class FlatWorld:
         return self.chunks[key]
 
     def _generate_chunk(self, cx, cz):
-        AIR, STONE, GRASS, DIRT, water, WATER = 0, 1, 2, 3, 8, 8
-        length = CHUNK_SIZE_X * CHUNK_SIZE_Z * CHUNK_SIZE_Y  # 32768
+        block_count = CHUNK_SIZE_X * CHUNK_SIZE_Z * CHUNK_SIZE_Y
+        block_types = bytearray(block_count)
+        metadata    = bytearray(block_count // 2)
+        block_light = bytearray(block_count // 2)
+        sky_light   = bytearray(block_count // 2)
 
-        block_types = bytearray(length)
-        metadata    = bytearray(length // 2)
-        block_light = bytearray(length // 2)
-        sky_light   = bytearray(length // 2)
-
+        # Full sky light (the client will darken opaque blocks as needed)
         for i in range(len(sky_light)):
             sky_light[i] = 0xFF
 
-        idx = 0
-        for y in range(CHUNK_SIZE_Y):
+        # YZX order: Y fastest, Z middle, X slowest
+        # index = y + (z * CHUNK_SIZE_Y) + (x * CHUNK_SIZE_Y * CHUNK_SIZE_Z)
+        for x in range(CHUNK_SIZE_X):
             for z in range(CHUNK_SIZE_Z):
-                for x in range(CHUNK_SIZE_X):
-                    if y == 0:
-                        block_types[idx] = water
+                for y in range(CHUNK_SIZE_Y):
+                    idx = y + (z * CHUNK_SIZE_Y) + (x * CHUNK_SIZE_Y * CHUNK_SIZE_Z)
+                    if y == 0 or y == 1:
+                        block_types[idx] = BEDROCK
                     else:
-                        block_types[idx] = WATER   # everything else water
-                    idx += 1
+                        block_types[idx] = AIR
 
         uncompressed = bytes(block_types) + bytes(metadata) + bytes(block_light) + bytes(sky_light)
         return zlib.compress(uncompressed)
@@ -119,7 +122,6 @@ class Player:
         self.pitch = 0.0
         self.on_ground = True
         self.sent_chunks = set()
-        self._spawn_time = time.monotonic()
 
     def update_position(self, x, y, stance, z, yaw, pitch, on_ground):
         self.x, self.y, self.stance, self.z = x, y, stance, z
@@ -148,8 +150,8 @@ async def send_spawn_position(writer, x, y, z):
 async def send_player_position_and_look(writer, player):
     writer.write(bytes([PACKET_PLAYER_POSITION_AND_LOOK]))
     write_double(writer, player.x)
-    write_double(writer, player.y)
-    write_double(writer, player.stance)
+    write_double(writer, player.y)          # feet
+    write_double(writer, player.stance)     # eyes
     write_double(writer, player.z)
     write_float(writer, player.yaw)
     write_float(writer, player.pitch)
@@ -166,11 +168,11 @@ async def send_pre_chunk(writer, cx, cz, mode=1):
 async def send_map_chunk(writer, cx, cz, data):
     writer.write(bytes([PACKET_MAP_CHUNK]))
     write_int(writer, cx * 16)
-    write_short(writer, 0)
+    write_short(writer, 0)                   # Y offset = 0 (whole column)
     write_int(writer, cz * 16)
-    write_byte(writer, CHUNK_SIZE_X - 1)
-    write_byte(writer, CHUNK_SIZE_Y - 1)
-    write_byte(writer, CHUNK_SIZE_Z - 1)
+    write_byte(writer, CHUNK_SIZE_X - 1)     # 15
+    write_byte(writer, CHUNK_SIZE_Y - 1)     # 127
+    write_byte(writer, CHUNK_SIZE_Z - 1)     # 15
     write_int(writer, len(data))
     writer.write(data)
     await writer.drain()
@@ -211,14 +213,14 @@ async def handle_client(reader, writer):
         write_byte(writer, 0)
         await writer.drain()
 
-        # ---- Spawn point: same Y=64 (now water) ----
+        # ---- Spawn point (compass) ----
         await send_spawn_position(writer, 0, SPAWN_Y_AIR, 0)
 
         # ---- Time update ----
         await send_time_update(writer, 0)
 
-        # ---- Send spawn chunks (all water) ----
-        print("    Sending water world chunks...")
+        # ---- Send spawn chunks ----
+        print("    Sending bedrock world chunks...")
         for dx in range(-SPAWN_CHUNK_RADIUS, SPAWN_CHUNK_RADIUS + 1):
             for dz in range(-SPAWN_CHUNK_RADIUS, SPAWN_CHUNK_RADIUS + 1):
                 cx, cz = dx, dz
@@ -229,13 +231,13 @@ async def handle_client(reader, writer):
                     player.sent_chunks.add(key)
         print("    Chunks sent")
 
-        # ---- Place player safely (forced correction for 5s) ----
+        # ---- Place player safely ----
         await send_player_position_and_look(writer, player)
         writer.write(bytes([PACKET_CHAT]))
-        write_string(writer, "§aWater world – if you still suffocate, it's not grass.")
+        write_string(writer, "§aFlat bedrock world – stable, no crash.")
         await writer.drain()
 
-        # ---- Game loop ----
+        # ---- Game loop (no forced correction) ----
         last_keep_alive = time.monotonic()
         keep_alive_interval = 1.0
 
@@ -247,13 +249,6 @@ async def handle_client(reader, writer):
                 if now - last_keep_alive >= keep_alive_interval:
                     await send_keep_alive(writer)
                     last_keep_alive = now
-                # Force safe Y for first 5 seconds
-                if now - player._spawn_time < CORRECTION_DURATION:
-                    if player.y < SAFE_FEET_Y:
-                        player.y = SAFE_FEET_Y
-                        player.stance = player.y + 1.62
-                        player.on_ground = True
-                        await send_player_position_and_look(writer, player)
                 continue
 
             packet_id = pkt[0]
